@@ -867,6 +867,240 @@ def get_learning_records():
     return md
 
 
+# ==================== 同义表达调教 ====================
+
+# 调教记录
+tuning_records = []
+
+
+def analyze_tuning(user_input: str):
+    """
+    第一步+第二步：搜索候选规则 + LLM分析哪些规则应该被更新。
+    返回: (分析结果Markdown, 搜索前的相似度JSON字符串)
+    """
+    if not user_input.strip():
+        return "请输入用户的需求表达", ""
+
+    log.info("调教分析: 用户输入=%s", user_input.strip()[:60])
+
+    # 搜索候选规则
+    matches = search_similar(user_input.strip(), top_k=5)
+    if not matches:
+        return "未找到任何候选规则", ""
+
+    # 记录调教前的相似度（用于验证对比）
+    before_scores = json.dumps({m["id"]: m["similarity"] for m in matches}, ensure_ascii=False)
+
+    # 构造LLM分析的prompt
+    rules_text = ""
+    for m in matches:
+        rules_text += f"[{m['id']}] {m['title']}（相似度: {m['similarity']:.4f}）\n"
+        rules_text += f"  描述: {m['description']}\n"
+        rules_text += f"  结构化字段: {m['structured_fields']}\n\n"
+
+    prompt = f"""你是一个规则匹配与调教专家。
+
+用户输入了一条需求描述，系统从规则库中检索到了多条候选规则。
+请分析：用户的描述应该关联到哪些规则？
+
+**重要约束**：
+- 单位必须一致才能关联（字节≠KB≠MB，ms≠s，等等）
+- 参数类型必须一致（文件大小≠内存大小，重传时间≠响应时间）
+- 数值必须匹配或兼容
+
+**用户输入：**
+{user_input.strip()}
+
+**候选规则：**
+{rules_text}
+
+请按以下JSON格式输出（不要输出其他内容）：
+```json
+{{
+  "analysis": [
+    {{
+      "rule_id": "规则ID",
+      "rule_title": "规则标题",
+      "should_update": true或false,
+      "reason": "判断理由（单位是否一致、参数是否匹配等）",
+      "synonym_old": "规则中的原始表达（如<=1450）",
+      "synonym_new": "用户的等价表达（如不超过1450）"
+    }}
+  ]
+}}
+```"""
+
+    log.info("调用LLM分析调教方案...")
+    t0 = time.time()
+    resp = client_zhipu.chat.completions.create(
+        model=CHAT_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.1,
+    )
+    llm_time = round(time.time() - t0, 2)
+    raw_output = resp.choices[0].message.content
+    log.info("LLM分析完成, 耗时%.2fs", llm_time)
+
+    # 解析LLM输出
+    try:
+        # 提取JSON部分
+        json_str = raw_output
+        if "```json" in json_str:
+            json_str = json_str.split("```json")[1].split("```")[0]
+        elif "```" in json_str:
+            json_str = json_str.split("```")[1].split("```")[0]
+        result = json.loads(json_str.strip())
+    except Exception as e:
+        log.warning("LLM输出解析失败: %s", e)
+        return f"**LLM分析结果（原始输出）：**\n\n{raw_output}\n\n解析失败: {e}", before_scores
+
+    # 格式化展示
+    md = f"**用户输入**: {user_input.strip()}\n\n"
+    md += f"**LLM分析耗时**: {llm_time}s\n\n"
+    md += "---\n\n"
+    md += "### AI分析结果\n\n"
+
+    for item in result.get("analysis", []):
+        if item.get("should_update"):
+            md += f"**{item['rule_id']}**: {item.get('rule_title', '')}\n"
+            md += f"- 判断: **应更新**\n"
+            md += f"- 理由: {item.get('reason', '')}\n"
+            md += f"- 同义映射: `{item.get('synonym_old', '')}` = `{item.get('synonym_new', '')}`\n\n"
+        else:
+            md += f"~~{item['rule_id']}~~: {item.get('rule_title', '')}\n"
+            md += f"- 判断: **不更新**\n"
+            md += f"- 理由: {item.get('reason', '')}\n\n"
+
+    # 把分析结果也存到JSON字符串里，供下一步使用
+    analysis_json = json.dumps(result, ensure_ascii=False)
+
+    return md, before_scores, analysis_json
+
+
+def apply_tuning(user_input: str, before_scores_json: str, analysis_json: str):
+    """
+    第三步+验证：根据LLM分析结果更新规则，然后验证效果。
+    """
+    if not analysis_json:
+        return "请先点击'分析'获取调教方案"
+
+    try:
+        analysis = json.loads(analysis_json)
+        before_scores = json.loads(before_scores_json) if before_scores_json else {}
+    except Exception as e:
+        return f"数据解析失败: {e}"
+
+    updates = [item for item in analysis.get("analysis", []) if item.get("should_update")]
+    if not updates:
+        return "没有需要更新的规则"
+
+    md = "### 执行调教更新\n\n"
+
+    for item in updates:
+        rule_id = item["rule_id"]
+        synonym_new = item.get("synonym_new", "")
+        synonym_old = item.get("synonym_old", "")
+
+        if not synonym_new:
+            md += f"**{rule_id}**: 未提取到同义表达，跳过\n\n"
+            continue
+
+        # 从Milvus查出当前规则
+        try:
+            rows = milvus_client.query(
+                collection_name=COLLECTION_NAME,
+                filter=f'id == "{rule_id}"',
+                output_fields=["id", "title", "description", "structured_fields", "source_text"],
+                limit=1,
+            )
+        except Exception as e:
+            md += f"**{rule_id}**: 查询失败 {e}\n\n"
+            continue
+
+        if not rows:
+            md += f"**{rule_id}**: 未找到该规则\n\n"
+            continue
+
+        row = rows[0]
+        old_desc = row["description"]
+
+        # 追加同义表达（用 || 分隔）
+        # 在原始表达后面追加，如: "<=1450" → "<=1450 || 不超过1450"
+        if synonym_old and synonym_old in old_desc:
+            new_desc = old_desc.replace(synonym_old, f"{synonym_old} || {synonym_new}")
+        else:
+            new_desc = f"{old_desc}\n同义表达: {synonym_new}"
+
+        md += f"**{rule_id}** — {row['title']}\n"
+        md += f"- 旧描述: `{old_desc}`\n"
+        md += f"- 新描述: `{new_desc}`\n"
+
+        # 重新向量化
+        new_source = f"{row['title']}\n{new_desc}"
+        t0 = time.time()
+        new_emb = get_embedding(new_source)
+        emb_time = round(time.time() - t0, 2)
+
+        # 删除旧记录 + 插入新记录（Milvus不支持原地更新向量，需要delete+insert）
+        milvus_client.delete(collection_name=COLLECTION_NAME, filter=f'id == "{rule_id}"')
+        milvus_client.insert(
+            collection_name=COLLECTION_NAME,
+            data=[{
+                "id": rule_id,
+                "vector": new_emb,
+                "title": row["title"],
+                "description": new_desc[:4000],
+                "structured_fields": row.get("structured_fields", ""),
+                "source_text": new_source[:4000],
+            }],
+        )
+
+        md += f"- 重新向量化耗时: {emb_time}s\n"
+        md += f"- Milvus已更新\n\n"
+
+        # 记录调教日志
+        learning_records.append({
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "req_id": rule_id,
+            "title": f"[调教] {row['title']}",
+            "original_query": user_input.strip()[:80] if user_input else "",
+            "description_preview": f"{synonym_old} → {synonym_old} || {synonym_new}",
+        })
+        tuning_records.append({
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "rule_id": rule_id,
+            "rule_title": row["title"],
+            "user_input": user_input.strip()[:80],
+            "old_desc": old_desc,
+            "new_desc": new_desc,
+            "synonym": f"{synonym_old} = {synonym_new}",
+        })
+
+    # 验证：用原始输入重新搜索，对比前后相似度
+    md += "---\n\n### 验证：调教前后对比\n\n"
+    if user_input and user_input.strip():
+        after_matches = search_similar(user_input.strip(), top_k=5)
+        md += f"**搜索词**: {user_input.strip()[:100]}\n\n"
+        md += "| 规则ID | 标题 | 调教前 | 调教后 | 变化 |\n"
+        md += "|--------|------|--------|--------|------|\n"
+        for m in after_matches:
+            before = before_scores.get(m["id"], "-")
+            after = m["similarity"]
+            if isinstance(before, (int, float)):
+                diff = after - before
+                if diff > 0.01:
+                    change = f"**+{diff:.4f}**"
+                elif diff < -0.01:
+                    change = f"{diff:.4f}"
+                else:
+                    change = "不变"
+                md += f"| `{m['id']}` | {m['title']} | {before:.4f} | **{after:.4f}** | {change} |\n"
+            else:
+                md += f"| `{m['id']}` | {m['title']} | {before} | **{after:.4f}** | 新出现 |\n"
+
+    return md
+
+
 # ==================== Gradio UI 构建 ====================
 # 使用Gradio的Blocks布局
 
@@ -1184,6 +1418,48 @@ with demo:
             btn_refresh_lr = gr.Button("刷新记录", variant="primary")
             lr_output = gr.Markdown()
             btn_refresh_lr.click(fn=get_learning_records, outputs=[lr_output])
+
+        # ==================== Tab 7: 规则调教 ====================
+        with gr.TabItem("规则调教"):
+            gr.Markdown("# 同义表达调教（教系统理解不同说法）")
+            gr.Markdown("当用户的表达和规则库中的描述不一致时，通过AI调教让系统学会同义映射")
+            gr.Markdown("> 示例：用户说"不超过1450字节"，规则库里写的是"<=1450；单位：字节"——调教后系统知道它们是同一个意思")
+
+            # 预置示例
+            gr.Markdown("**快捷示例:**")
+            with gr.Row():
+                btn_tune_ex1 = gr.Button("文件大小不超过1450字节", size="sm", variant="primary")
+                btn_tune_ex2 = gr.Button("报文重发机制", size="sm")
+
+            tune_input = gr.Textbox(
+                label="第一步：输入用户的需求表达",
+                placeholder="输入一个和规则库描述不一致的表达...",
+                lines=2,
+                value="文件大小不超过1450字节",
+            )
+            btn_analyze = gr.Button("分析（AI判断哪些规则应该更新）", variant="primary", size="lg")
+            tune_analysis = gr.Markdown()
+            tune_before = gr.Textbox(visible=False)  # 隐藏字段：调教前相似度
+            tune_result_json = gr.Textbox(visible=False)  # 隐藏字段：LLM分析结果JSON
+
+            btn_tune_ex1.click(fn=lambda: "文件大小不超过1450字节", outputs=[tune_input])
+            btn_tune_ex2.click(fn=lambda: "报文重发机制", outputs=[tune_input])
+
+            btn_analyze.click(
+                fn=analyze_tuning,
+                inputs=[tune_input],
+                outputs=[tune_analysis, tune_before, tune_result_json],
+            )
+
+            gr.Markdown("---")
+            btn_apply = gr.Button("第二步：确认调教并更新规则", variant="primary", size="lg")
+            tune_apply_result = gr.Markdown()
+
+            btn_apply.click(
+                fn=apply_tuning,
+                inputs=[tune_input, tune_before, tune_result_json],
+                outputs=[tune_apply_result],
+            )
 
 
 # ==================== 启动入口 ====================

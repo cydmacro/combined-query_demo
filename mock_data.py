@@ -123,6 +123,19 @@ STANDARD_REQUIREMENTS = [
         "description": "车载以太网节点应支持SOME/IP-SD（Service Discovery）协议。服务发现使用UDP多播，端口30490，初始延迟为[0ms, 500ms]随机值。",
         "structured_fields": "协议层=SOME/IP；模块=服务发现；对象=车载节点；参数类型=端口/延迟；约束级别=必须",
     },
+    # ---- 文件大小规则（用于调教演示） ----
+    {
+        "id": "R-FILE-001",
+        "title": "文件大小限制（字节）",
+        "description": "文件大小：<=1450；单位：字节",
+        "structured_fields": "模块=文件管理；参数类型=文件大小；单位=字节；约束级别=必须",
+    },
+    {
+        "id": "R-FILE-002",
+        "title": "文件大小限制（KB）",
+        "description": "文件大小：小于等于1450；单位：kb",
+        "structured_fields": "模块=文件管理；参数类型=文件大小；单位=kb；约束级别=必须",
+    },
 ]
 
 # 用于demo的测试新需求
