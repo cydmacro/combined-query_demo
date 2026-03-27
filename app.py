@@ -765,6 +765,108 @@ def do_hybrid_search_demo(query_text: str, filter_expr: str, top_k: int):
     return md
 
 
+# ==================== 自我迭代增强匹配 ====================
+
+# 学习记录（记录每次用户反馈添加的需求）
+learning_records = []
+
+
+def feedback_add_to_kb(req_id, title, description, structured_fields, original_query):
+    """
+    用户反馈"未匹配"后，将新需求添加到知识库。
+    添加成功后自动用原始搜索词重新搜索，验证闭环效果。
+    """
+    if not req_id.strip() or not title.strip() or not description.strip():
+        return "请填写ID、标题和描述", ""
+
+    log.info("自我学习: 用户添加新标准需求 %s - %s", req_id.strip(), title.strip())
+
+    # 向量化并入库
+    source_text = f"{title}\n{description}"
+    t0 = time.time()
+    emb = get_embedding(source_text)
+    embed_time = round(time.time() - t0, 2)
+
+    milvus_client.insert(
+        collection_name=COLLECTION_NAME,
+        data=[{
+            "id": req_id.strip(),
+            "vector": emb,
+            "title": title.strip(),
+            "description": description.strip()[:4000],
+            "structured_fields": structured_fields.strip() if structured_fields else "",
+            "source_text": source_text[:4000],
+        }],
+    )
+
+    # 记录到入库日志
+    ingest_log.append({
+        "step": len(ingest_log) + 1,
+        "id": req_id.strip(),
+        "title": title.strip(),
+        "source_text_len": len(source_text),
+        "vector_dim": len(emb),
+        "vector_preview": [round(v, 6) for v in emb[:8]],
+        "embed_time_sec": embed_time,
+        "timestamp": datetime.now().strftime("%H:%M:%S"),
+    })
+
+    # 记录学习记录
+    learning_records.append({
+        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "req_id": req_id.strip(),
+        "title": title.strip(),
+        "original_query": original_query.strip() if original_query else "",
+        "description_preview": description.strip()[:80],
+    })
+
+    result = f"**入库成功!**\n\n"
+    result += f"- ID: `{req_id.strip()}`\n"
+    result += f"- 标题: {title.strip()}\n"
+    result += f"- 向量维度: {len(emb)} 维\n"
+    result += f"- Embedding耗时: {embed_time} 秒\n\n"
+
+    # 用原始搜索词重新搜索，验证闭环
+    verify = ""
+    if original_query and original_query.strip():
+        log.info("验证闭环: 用原始搜索词 '%s' 重新搜索...", original_query.strip()[:40])
+        try:
+            matches = search_similar(original_query.strip(), top_k=5)
+            verify = f"### 验证结果：用原始搜索词重新搜索\n\n"
+            verify += f"**搜索词**: {original_query.strip()[:100]}\n\n"
+            found_new = False
+            verify += "| # | 相似度 | ID | 标题 |\n"
+            verify += "|---|--------|-----|------|\n"
+            for i, m in enumerate(matches):
+                marker = " **<-- 新增**" if m["id"] == req_id.strip() else ""
+                if m["id"] == req_id.strip():
+                    found_new = True
+                verify += f"| {i+1} | **{m['similarity']:.4f}** | `{m['id']}` | {m['title']}{marker} |\n"
+
+            if found_new:
+                verify += f"\n> **闭环验证成功!** 刚添加的 `{req_id.strip()}` 已经能被搜索到了。\n"
+            else:
+                verify += f"\n> 新需求已入库，但在当前Top5中未出现（可能相似度排名靠后，可增大TopK查看）。\n"
+        except Exception as e:
+            verify = f"验证搜索失败: {e}"
+
+    return result, verify
+
+
+def get_learning_records():
+    """获取学习记录"""
+    if not learning_records:
+        return "暂无学习记录。当用户在匹配结果不满意时添加新标准需求后，记录会显示在这里。"
+
+    md = f"## 系统学习记录\n\n"
+    md += f"**总计学习**: {len(learning_records)} 条用户反馈\n\n"
+    md += "| # | 时间 | 需求ID | 标题 | 原始搜索词 |\n"
+    md += "|---|------|--------|------|----------|\n"
+    for i, r in enumerate(reversed(learning_records)):
+        md += f"| {i+1} | {r['time']} | `{r['req_id']}` | {r['title']} | {r['original_query'][:40] or '-'} |\n"
+    return md
+
+
 # ==================== Gradio UI 构建 ====================
 # 使用Gradio的Blocks布局
 
@@ -823,6 +925,48 @@ with demo:
                 fn=lambda text, k, t: do_match(text, k, t, "手动"),
                 inputs=[input_text, top_k, threshold],
                 outputs=[lib_output, analysis_output, history_output],
+            )
+
+            # ---- 自我迭代学习区域 ----
+            gr.Markdown("---")
+            gr.Markdown("### 匹配结果不满意？帮助系统学习")
+            gr.Markdown("将此需求添加到标准需求库，**下次搜索同类需求就能匹配到**（自我迭代增强）")
+
+            with gr.Row():
+                fb_id = gr.Textbox(label="需求ID", placeholder="如: R-NEW-001（自动生成或手动填写）", scale=1)
+                fb_title = gr.Textbox(label="标题", placeholder="输入标准需求标题", scale=2)
+            fb_desc = gr.Textbox(label="描述（可基于上方输入内容修改完善）", placeholder="标准需求的完整描述...", lines=3)
+            fb_fields = gr.Textbox(label="结构化字段（可选）", placeholder="如: 协议层=TCP；模块=超时重传；约束级别=必须")
+            fb_query = gr.Textbox(label="原始搜索词（用于验证闭环，会自动填入）", interactive=False)
+
+            with gr.Row():
+                btn_fb_prefill = gr.Button("从上方输入预填", variant="secondary")
+                btn_fb_add = gr.Button("添加到标准需求库并验证", variant="primary", size="lg")
+
+            fb_result = gr.Markdown()
+            fb_verify = gr.Markdown()
+
+            # 预填按钮：从上方输入框提取内容自动填入
+            def prefill_feedback(input_text_val):
+                import hashlib
+                # 自动生成ID
+                auto_id = f"R-FB-{hashlib.md5(input_text_val.encode()).hexdigest()[:4].upper()}"
+                # 取第一行作为标题，其余作为描述
+                lines = input_text_val.strip().split('\n')
+                title = lines[0][:100] if lines else ""
+                desc = input_text_val.strip()
+                return auto_id, title, desc, input_text_val.strip()
+
+            btn_fb_prefill.click(
+                fn=prefill_feedback,
+                inputs=[input_text],
+                outputs=[fb_id, fb_title, fb_desc, fb_query],
+            )
+
+            btn_fb_add.click(
+                fn=feedback_add_to_kb,
+                inputs=[fb_id, fb_title, fb_desc, fb_fields, fb_query],
+                outputs=[fb_result, fb_verify],
             )
 
         # ==================== Tab 2: 知识库管理（展示入库过程） ====================
@@ -1032,6 +1176,14 @@ with demo:
                 return md, raw
 
             btn_emb.click(fn=do_embedding_demo, inputs=[emb_input], outputs=[emb_output, emb_raw])
+
+        # ==================== Tab 6: 学习记录 ====================
+        with gr.TabItem("学习记录"):
+            gr.Markdown("# 系统自我学习记录")
+            gr.Markdown("展示所有通过用户反馈添加到标准需求库的需求，体现系统的**自我迭代增强**能力")
+            btn_refresh_lr = gr.Button("刷新记录", variant="primary")
+            lr_output = gr.Markdown()
+            btn_refresh_lr.click(fn=get_learning_records, outputs=[lr_output])
 
 
 # ==================== 启动入口 ====================
